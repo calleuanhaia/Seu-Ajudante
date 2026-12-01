@@ -4,3 +4,4 @@ node_modules/
 .baileys_auth/
 .data/
 .wwebjs_auth/
+public/assets/aistudio/
