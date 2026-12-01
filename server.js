@@ -198,6 +198,7 @@ app.get('/webhook/whatsapp', (req, res) => {
 app.post('/webhook/whatsapp', (req, res) => {
   // Responde 200 imediatamente conforme exigência da Meta Cloud API
   res.sendStatus(200);
+  console.log('[WEBHOOK RECEBIDO]', JSON.stringify(req.body));
   whatsappBot.handleCloudWebhook(req.body).catch((err) => {
     console.error('[WHATSAPP CLOUD] Erro no webhook:', err.message);
   });
