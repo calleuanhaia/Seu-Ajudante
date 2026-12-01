@@ -2,7 +2,7 @@
 require('dotenv').config();
 const express = require('express');
 const mysql = require('mysql2');
-const bcrypt = require('bcrypt');
+const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
 const path = require('path');
@@ -10,8 +10,8 @@ const fs = require('fs');
 const dns = require('dns').promises;
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
-const qrcodeTerminal = require('qrcode-terminal');
-const QRCode = require('qrcode');
+const { createMockDb } = require('./mockDb');
+const { createWhatsAppBot } = require('./bot');
 
 // 2. INICIALIZANDO O SERVIDOR EXPRESS
 const app = express();
@@ -20,20 +20,45 @@ app.use(express.json());
 app.use(cors());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// 3. CONECTANDO AO BANCO DE DADOS
-const db = mysql.createConnection({
-  host: 'localhost',
-  user: 'root',             // Modifique se o seu usuário MySQL for diferente
-  password: 'ca140806',             // Modifique se o seu MySQL tiver senha
-  database: 'projetoservicos' // Atualizado para o novo banco
+// 3. CONECTANDO AO BANCO DE DADOS (MYSQL REAL COM FALLBACK PERSISTENTE)
+const mockDb = createMockDb();
+let activeDb = mockDb;
+
+const mysqlConn = mysql.createConnection({
+  host: process.env.MYSQL_HOST || 'localhost',
+  user: process.env.MYSQL_USER || 'root',
+  password: process.env.MYSQL_PASSWORD !== undefined ? process.env.MYSQL_PASSWORD : 'ca140806',
+  database: process.env.MYSQL_DATABASE || 'projetoservicos',
+  connectTimeout: 1500
 });
 
-db.connect((err) => {
-  if (err) throw err;
-  console.log('Conectado ao banco de dados projetoservicos com sucesso!');
+mysqlConn.on('error', (err) => {
+  console.warn('[DB] Erro na conexão MySQL — mantendo fallback local:', err.message);
+  activeDb = mockDb;
 });
 
-const SECRET_KEY = 'minha_chave_secreta_super_segura_123';
+mysqlConn.connect((err) => {
+  if (err) {
+    console.warn('[DB] MySQL indisponível — usando banco local persistente (.data/mock-db.json):', err.message);
+    activeDb = mockDb;
+  } else {
+    console.log('Conectado ao banco de dados MySQL projetoservicos com sucesso!');
+    activeDb = mysqlConn;
+  }
+});
+
+const db = {
+  query: (...args) => activeDb.query(...args)
+};
+
+const SECRET_KEY = process.env.JWT_SECRET || 'minha_chave_secreta_super_segura_123';
+
+const whatsappBot = createWhatsAppBot({
+  db,
+  normalizarTelefone: (...args) => normalizarTelefone(...args),
+  validarHorarioTrabalhador: (...args) => validarHorarioTrabalhador(...args),
+  criarNotificacao: (...args) => criarNotificacao(...args)
+});
 
 // ==========================================
 // HELPERS DE VALIDAÇÃO E ENVIO DE CÓDIGO (6 DÍGITOS)
@@ -155,109 +180,49 @@ app.post('/enviar-codigo-email', async (req, res) => {
 });
 
 // ==========================================
-// CLIENTE WHATSAPP (BAILEYS — SEM NAVEGADOR, ENVIO GRATUITO)
+// WHATSAPP CLOUD API (META OFICIAL — WEBHOOK)
 // ==========================================
-const BAILEYS_AUTH_DIR = path.join(__dirname, '.baileys_auth');
-const baileysLogger = {
-  level: 'silent',
-  trace() { }, debug() { }, info() { }, warn() { }, error() { }, fatal() { },
-  child() { return baileysLogger; }
-};
+app.get('/webhook/whatsapp', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || '';
 
-let whatsappSock = null;
-let whatsappPronto = false;
-let whatsappQrDataUrl = null;
-let whatsappErro = null;
-
-async function iniciarWhatsApp() {
-  try {
-    const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = await import('@whiskeysockets/baileys');
-    const { state, saveCreds } = await useMultiFileAuthState(BAILEYS_AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const sock = makeWASocket({
-      version,
-      auth: state,
-      logger: baileysLogger,
-      browser: ['Projeto Servicos', 'Chrome', '1.0.0']
-    });
-    whatsappSock = sock;
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
-      if (qr) {
-        whatsappPronto = false;
-        whatsappErro = null;
-        console.log('\n[WHATSAPP] Escaneie o QR Code abaixo ou acesse http://localhost:3000/whatsapp-qr');
-        qrcodeTerminal.generate(qr, { small: true });
-        try {
-          whatsappQrDataUrl = await QRCode.toDataURL(qr);
-        } catch (e) {
-          whatsappQrDataUrl = null;
-        }
-      }
-
-      if (connection === 'open') {
-        whatsappPronto = true;
-        whatsappQrDataUrl = null;
-        whatsappErro = null;
-        console.log('✅ WhatsApp conectado e pronto para enviar códigos!');
-      } else if (connection === 'close') {
-        whatsappPronto = false;
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const deveReconectar = statusCode !== DisconnectReason.loggedOut;
-        console.log('[WHATSAPP] Conexão fechada. Reconectar:', deveReconectar);
-        if (!deveReconectar) {
-          try { fs.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (e) { }
-        }
-        setTimeout(() => iniciarWhatsApp(), 2000);
-      }
-    });
-  } catch (err) {
-    whatsappErro = err.message;
-    console.error('[WHATSAPP] Erro ao iniciar Baileys:', err.message);
+  if (mode === 'subscribe' && verifyToken && token === verifyToken) {
+    console.log('✅ Webhook do WhatsApp verificado com sucesso pela Meta!');
+    return res.status(200).send(challenge);
   }
-}
+  return res.sendStatus(403);
+});
 
-iniciarWhatsApp();
+app.post('/webhook/whatsapp', (req, res) => {
+  // Responde 200 imediatamente conforme exigência da Meta Cloud API
+  res.sendStatus(200);
+  whatsappBot.handleCloudWebhook(req.body).catch((err) => {
+    console.error('[WHATSAPP CLOUD] Erro no webhook:', err.message);
+  });
+});
 
-// Página simples para conectar o WhatsApp via QR Code no navegador
-app.get('/whatsapp-qr', (req, res) => {
+app.get('/whatsapp-status', (req, res) => {
+  const configurado = Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_VERIFY_TOKEN);
+  const geminiOk = Boolean(process.env.GEMINI_API_KEY);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  if (whatsappPronto) {
-    return res.send(`
-      <body style="background:#0f172a;color:#34d399;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;">
-        <h2>✅ WhatsApp conectado com sucesso!</h2>
-        <p style="color:#cbd5e1;">Você já pode fechar esta aba e enviar códigos de verificação pelo telefone.</p>
-      </body>
-    `);
-  }
-  const corpo = whatsappQrDataUrl
-    ? `<img src="${whatsappQrDataUrl}" alt="QR Code WhatsApp" style="background:#fff;padding:16px;border-radius:12px;width:280px;height:280px;" /><p style="color:#94a3b8;margin-top:16px;">Abra o WhatsApp no celular → Aparelhos conectados → Conectar aparelho</p>`
-    : `<p style="color:#facc15;">${whatsappErro ? 'Erro: ' + whatsappErro : 'Gerando QR Code do WhatsApp... aguarde alguns segundos.'}</p>${whatsappErro ? '<a href="/whatsapp-reset" style="margin-top:14px;padding:10px 18px;background:#ca8a04;color:#0f172a;font-weight:bold;border-radius:8px;text-decoration:none;">Limpar sessão e tentar novamente</a>' : ''}`;
   res.send(`
-    <html><head><meta http-equiv="refresh" content="3"><title>Conectar WhatsApp</title></head>
-    <body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;">
-      <h2 style="color:#eab308;margin-bottom:16px;">Conectar WhatsApp (Envio de Códigos)</h2>
-      ${corpo}
-    </body></html>
+    <body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;padding:24px;text-align:center;">
+      <h2 style="color:#eab308;margin-bottom:12px;">WhatsApp Cloud API (Oficial da Meta)</h2>
+      <p style="color:${configurado ? '#34d399' : '#facc15'};font-weight:bold;">
+        ${configurado ? '✅ Credenciais da Meta configuradas!' : '⚠️ Configure WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID e WHATSAPP_VERIFY_TOKEN.'}
+      </p>
+      <p style="color:${geminiOk ? '#34d399' : '#facc15'};">
+        ${geminiOk ? '✅ Gemini IA ativa' : '⚠️ GEMINI_API_KEY não configurada'}
+      </p>
+      <p style="color:#94a3b8;font-size:14px;margin-top:12px;">Endpoint do Webhook: <code>/webhook/whatsapp</code></p>
+    </body>
   `);
 });
 
-app.get('/whatsapp-reset', async (req, res) => {
-  whatsappPronto = false;
-  whatsappQrDataUrl = null;
-  whatsappErro = null;
-  try { whatsappSock?.end(undefined); } catch (e) { }
-  try { fs.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (e) { }
-  iniciarWhatsApp();
-  res.redirect('/whatsapp-qr');
-});
-
 // ==========================================
-// ROTA: ENVIAR CÓDIGO DE VERIFICAÇÃO POR WHATSAPP (TELEFONE)
+// ROTA: ENVIAR CÓDIGO DE VERIFICAÇÃO POR WHATSAPP (CLOUD API)
 // ==========================================
 app.post('/enviar-codigo-telefone', async (req, res) => {
   const { telefone } = req.body;
@@ -266,48 +231,43 @@ app.post('/enviar-codigo-telefone', async (req, res) => {
     return res.status(400).json({ erro: valTel.erro });
   }
 
-  if (!whatsappPronto || !whatsappSock) {
-    return res.status(503).json({
-      erro: 'WhatsApp ainda não conectado. Acesse /whatsapp-qr para escanear o QR Code.',
-      precisaQr: true
-    });
-  }
-
   const destinoNormalizado = valTel.limpo;
   const codigo = crypto.randomInt(100000, 1000000).toString();
+  const temCloudApi = Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
 
-  try {
-    const [resultado] = await whatsappSock.onWhatsApp('55' + destinoNormalizado);
-    if (!resultado || !resultado.exists) {
-      return res.status(400).json({ erro: 'Este número não possui WhatsApp ativo.' });
-    }
+  db.query('DELETE FROM verificacoes_cadastro WHERE destino = ? AND tipo = ?', [destinoNormalizado, 'telefone'], async (errDel) => {
+    if (errDel) return res.status(500).json({ erro: 'Erro ao preparar verificação.' });
 
-    db.query('DELETE FROM verificacoes_cadastro WHERE destino = ? AND tipo = ?', [destinoNormalizado, 'telefone'], async (errDel) => {
-      if (errDel) return res.status(500).json({ erro: 'Erro ao preparar verificação.' });
+    const sqlIns = `
+      INSERT INTO verificacoes_cadastro (destino, tipo, codigo, verificado, tentativas, expira_em)
+      VALUES (?, 'telefone', ?, 0, 0, DATE_ADD(NOW(), INTERVAL 1 MINUTE))
+    `;
+    db.query(sqlIns, [destinoNormalizado, codigo], async (errIns) => {
+      if (errIns) return res.status(500).json({ erro: 'Erro ao gerar código de verificação.' });
 
-      const sqlIns = `
-        INSERT INTO verificacoes_cadastro (destino, tipo, codigo, verificado, tentativas, expira_em)
-        VALUES (?, 'telefone', ?, 0, 0, DATE_ADD(NOW(), INTERVAL 1 MINUTE))
-      `;
-      db.query(sqlIns, [destinoNormalizado, codigo], async (errIns) => {
-        if (errIns) return res.status(500).json({ erro: 'Erro ao gerar código de verificação.' });
+      if (!temCloudApi) {
+        console.log(`[DEV] Código WhatsApp para ${destinoNormalizado}: ${codigo}`);
+        return res.json({ mensagem: 'Código gerado em modo desenvolvimento (confira o log do servidor).' });
+      }
 
-        try {
-          await whatsappSock.sendMessage(resultado.jid, {
-            text: `*Projeto Serviços*\nAqui seu código de 6 dígitos: *${codigo}*\n\nVálido por 1 minuto. Não compartilhe com ninguém.`
-          });
-          res.json({ mensagem: 'Código enviado para o seu WhatsApp!' });
-        } catch (errWpp) {
-          db.query('DELETE FROM verificacoes_cadastro WHERE destino = ? AND tipo = ?', [destinoNormalizado, 'telefone']);
-          console.error('[WHATSAPP] Erro ao enviar mensagem:', errWpp.message);
-          res.status(500).json({ erro: 'Falha ao enviar mensagem pelo WhatsApp.' });
-        }
-      });
+      try {
+        await whatsappBot.sendWhatsAppCloudText(
+          destinoNormalizado,
+          `*Projeto Serviços*\nAqui seu código de 6 dígitos: *${codigo}*\n\nVálido por 1 minuto. Não compartilhe com ninguém.`
+        );
+        res.json({ mensagem: 'Código enviado para o seu WhatsApp!' });
+      } catch (errWpp) {
+        db.query('DELETE FROM verificacoes_cadastro WHERE destino = ? AND tipo = ?', [destinoNormalizado, 'telefone']);
+        console.error('[WHATSAPP CLOUD] Erro ao enviar código:', errWpp.message);
+        const foraJanela = errWpp.code === 131047 || errWpp.code === 131026;
+        res.status(500).json({
+          erro: foraJanela
+            ? 'Envie um "Oi" primeiro para o WhatsApp oficial do sistema para liberar o recebimento de mensagens de teste.'
+            : 'Falha ao enviar mensagem pela WhatsApp Cloud API. Verifique o token e a lista de números de teste na Meta.'
+        });
+      }
     });
-  } catch (errLookup) {
-    console.error('[WHATSAPP] Erro ao consultar número:', errLookup.message);
-    res.status(500).json({ erro: 'Erro ao validar número no WhatsApp.' });
-  }
+  });
 });
 
 // ==========================================
@@ -869,6 +829,7 @@ function criarNotificacao(id_usuario, tipo_usuario, titulo, mensagem) {
   db.query(sql, [id_usuario, tipo_usuario, titulo, mensagem], (err) => {
     if (err) console.error('Erro ao criar notificação:', err);
   });
+  whatsappBot.notificarUsuarioWhatsApp(id_usuario, tipo_usuario, titulo, mensagem);
 }
 
 app.get('/notificacoes', autenticarToken, (req, res) => {
@@ -1389,8 +1350,7 @@ app.put('/agendamentos/:id/cancelar', autenticarToken, (req, res) => {
 });
 
 // 4. LIGANDO O SERVIDOR
-const PORT = 3000;
-app.listen(PORT, () => {
-  console.log(`Servidor rodando e escutando na porta ${PORT}`);
-  console.log(`Acesse: http://localhost:${PORT}`);
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Servidor rodando e escutando em http://0.0.0.0:${PORT}`);
 });
