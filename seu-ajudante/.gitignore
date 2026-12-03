@@ -1,0 +1,7 @@
+node_modules/
+.env
+*.log
+.baileys_auth/
+.data/
+.wwebjs_auth/
+public/assets/aistudio/

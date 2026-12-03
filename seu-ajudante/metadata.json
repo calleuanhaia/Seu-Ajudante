@@ -1,0 +1,8 @@
+{
+  "name": "Projeto Serviços",
+  "description": "Plataforma local de contratação de serviços com agendamento e assistente estilo WhatsApp integrado à IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
